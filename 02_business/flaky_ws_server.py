@@ -3,7 +3,7 @@
 模式（循环）：
   正常 ACK 3 条 → 完全沉默 100 秒 → 正常 ACK 3 条 → 沉默 100 秒 → ...
 
-和①的 flaky 唯一区别：这里对 heartbeat 和 telemetry 都回对应类型的 ACK。
+和①的 flaky 唯一区别：这里对 heartbeat 和 business 都回对应类型的 ACK。
 客户端会同时发心跳和业务，任何一条回执都能销账并推进恢复链。
 
 客户端预期（默认策略）：
@@ -28,8 +28,8 @@ BAD_SECONDS = 100
 def build_ack(msg):
     """按入站类型回对应 ACK；未知类型回心跳 ACK，保证客户端仍能销账。"""
     seq = msg.get("seq")
-    if msg.get("type") == "telemetry":
-        return json.dumps({"type": "telemetry_ack", "ack_seq": seq})
+    if msg.get("type") == "business":
+        return json.dumps({"type": "business_ack", "ack_seq": seq})
     return json.dumps({"type": "heartbeat_ack", "ack_seq": seq})
 
 

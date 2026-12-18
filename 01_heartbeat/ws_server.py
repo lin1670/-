@@ -11,8 +11,8 @@
   - 累计 misses_to_offline 次 → 离线
   - 再次收到入站消息 → ack 链推进（离线→不稳定，连续 acks_to_online 次→在线）
 
-本阶段不实现真实注册握手：策略用 DEFAULT_POLICY 模拟"已取到"。
-真实接入时把 `policy = DEFAULT_POLICY` 换成 `resolve_policy(device_id)` 即可。
+本期不做注册：设备标识随连接地址传入，resolve_policy(device_id) 统一返回默认策略，
+期末换成按 device_id 查设备档案即可。
 
 关键坑（和旧版相同）：
   1. app.config.WEBSOCKET_PING_INTERVAL = None  ← 关底层 ping
@@ -43,14 +43,19 @@ async def check_client_silence(monitor):
         monitor.check_silence_duration()
 
 
+def resolve_policy(device_id):
+    """本期统一返回默认策略；期末按 device_id 查设备档案。"""
+    return DEFAULT_POLICY
+
+
 @app.websocket("/ws")
 async def handler(request, ws):
     """每个客户端连接都会进入这个协程。"""
     peer = request.ip
     print(f"[sanic] 客户端已连接：{peer}")
 
-    # 假设已取到该设备的策略；真实接入时换成 policy = resolve_policy(device_id)
-    policy = DEFAULT_POLICY
+    # 设备标识随连接地址传入；本期所有设备共用默认策略
+    policy = resolve_policy(request.args.get("device_id"))
 
     # 每个连接一套独立的判定对象
     status = LinkStatusMachine(f"客户端{peer}", policy)

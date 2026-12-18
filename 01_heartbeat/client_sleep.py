@@ -16,7 +16,7 @@ import time
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
-from config import CHECK_INTERVAL, URI
+from config import CHECK_INTERVAL, CONNECT_URI, URI
 from device_policy import DEFAULT_POLICY
 from link_status import LinkStatusMachine, AwaitingAck
 
@@ -122,7 +122,7 @@ def checker_loop(awaiting_ack, status, policy, stop_event):
 
 
 def main():
-    # 假设已取到策略；真实接入换成 resolve_policy(device_id)
+    # 本阶段两端都用默认参数；后期改由注册结果下发
     policy = DEFAULT_POLICY
 
     status = LinkStatusMachine("服务端", policy)
@@ -130,7 +130,7 @@ def main():
     out_clock = OutboundClock()
     stop_event = threading.Event()
 
-    with connect(URI, ping_interval=None, proxy=None) as ws:
+    with connect(CONNECT_URI, ping_interval=None, proxy=None) as ws:
         print(f"[sleep] 已连接 {URI}")
         print(f"[sleep] 策略 device_id={policy.device_id} "
               f"heartbeat={policy.heartbeat_interval_seconds}s "

@@ -1,4 +1,4 @@
-# 设备策略与握手设计（周期性心跳三态）
+# 设备策略与设备标识设计（周期性心跳三态）
 
 > 本文件记录"按设备策略判定链路三态"的设计结论。
 > **当前里程碑只做周期性心跳**；策略参数视为"已经取到"，心跳代码不掺数据库获取逻辑。
@@ -25,40 +25,31 @@
 
 ---
 
-## 2. 握手报文
+## 2. 连接与设备身份
 
-连接建立后，客户端第一条消息必须是注册；服务端查表拿到策略后下发。
+设备标识随连接地址传入，不占用报文：
 
-### 2.1 客户端 → 服务端：注册
-```json
-{"type": "register", "device_id": "ecu-brake-001"}
+```
+ws://host:8888/ws?device_id=ecu-brake-001
 ```
 
-### 2.2 服务端 → 客户端：注册成功（携带策略）
-```json
-{
-  "type": "register_ack",
-  "device_id": "ecu-brake-001",
-  "heartbeat_interval_seconds": 2,
-  "ack_timeout_seconds": 1,
-  "misses_to_offline": 5,
-  "acks_to_online": 3
-}
-```
+服务端在连接建立时从查询参数里取出 `device_id`，交给 `resolve_policy()` 取这台设备的策略；取不到就关闭连接，不进入判定。
 
-### 2.3 服务端 → 客户端：注册失败
-```json
-{"type": "register_nack", "reason": "unknown_device"}
-```
-`reason` 仅三个值：`unknown_device` / `disabled` / `bad_request`。
+链路上没有 `register` / `register_ack` 报文。设备的注册、分组与档案维护属于设备管理服务，通过 HTTP 接口完成；链路只负责通道本身。
 
-### 2.4 周期心跳（沿用现有，不新增字段）
+### 2.1 周期心跳
 ```json
 {"type": "heartbeat", "seq": 1}
 {"type": "heartbeat_ack", "ack_seq": 1}
 ```
 
-> 客户端必须**收到 `register_ack` 之后**才开始按 `heartbeat_interval_seconds` 发心跳。
+### 2.2 业务报文
+```json
+{"type": "business", "seq": 2, "ts": 1766000005.0, "data": {"temp": 36.5}}
+{"type": "business_ack", "ack_seq": 2}
+```
+
+> 连接建立并取到策略之后，客户端立即发首拍心跳，此后空闲满 `heartbeat_interval_seconds` 补一拍；有业务报文时心跳跳过。
 
 ---
 
@@ -68,13 +59,13 @@
 
 | 字段 | 类型 | 含义 | 谁用 |
 |---|---|---|---|
-| `device_id` | VARCHAR(64) PK | 设备唯一标识，客户端注册时报这个 | 两端 |
+| `device_id` | VARCHAR(64) PK | 设备唯一标识，连接地址里带这个 | 两端 |
 | `device_type` | VARCHAR(32) | 仅用于分组/展示，**不参与判定** | 管理 |
 | `heartbeat_interval_seconds` | SMALLINT UNSIGNED | 设备多久发一拍（秒），也是服务端后续补记超时的节奏 | 两端 |
 | `ack_timeout_seconds` | SMALLINT UNSIGNED | 单条报文等回执的窗口（秒）；服务端首窗另加一个心跳周期 | 两端 |
 | `misses_to_offline` | TINYINT UNSIGNED | 连续超时几次 → 离线 | 两端 |
 | `acks_to_online` | TINYINT UNSIGNED | 连续收到几次响应 → 在线 | 两端 |
-| `enabled` | TINYINT(1) | 禁用设备不接注册 | 管理 |
+| `enabled` | TINYINT(1) | 禁用设备不允许接入 | 管理 |
 | `created_at` | DATETIME | 管理字段 | 管理 |
 | `updated_at` | DATETIME | 管理字段 | 管理 |
 
@@ -149,42 +140,41 @@ DEFAULT_POLICY = DevicePolicy(
 
 ## 5. 服务端设计模式（三段式）
 
-**每个连接一条独立上下文，策略在注册时解析一次，之后全程复用。** 不做全局单例，也不每拍查库。
+**每个连接一条独立上下文，策略在连接建立时解析一次，之后全程复用。** 不做全局单例，也不每拍查库。
 
 ```
-async def handler(ws):
-    # ① 注册阶段：还没有策略，用固定 REGISTER_TIMEOUT 兜底
-    device_id = await wait_register(ws, timeout=REGISTER_TIMEOUT)
+async def handler(request, ws):
+    # ① 从连接地址取标识（没有标识就不建立判定）
+    device_id = request.args.get("device_id")
 
-    # ② 取策略（唯一一次；本阶段可直接给 DEFAULT_POLICY / 字面量）
+    # ② 取策略（唯一一次；本阶段恒返回 DEFAULT_POLICY）
     policy = resolve_policy(device_id)          # 注入点，不含在心跳模块内
     if policy is None:
-        await ws.send(register_nack("unknown_device")); return
+        await ws.close(); return
 
-    # ③ 下发策略
-    await ws.send(register_ack(policy))
-
-    # ④ 从"发完 ack 的这一刻"开始判活
+    # ③ 从"连接建立并取到策略的这一刻"开始判活
     link_status = LinkStatusMachine(policy.device_id, policy)
     monitor = InboundSilenceMonitor(link_status, policy)
     checker = create_task(check_client_silence(monitor))   # 每秒 check_silence_duration()
 
-    # ⑤ 收消息循环
+    # ④ 收消息循环
     while True:
         msg = await ws.recv()
         monitor.mark_seen()              # 任何入站都算"还活着"
         link_status.record_ack()
         if msg.type == "heartbeat":
-            await ws.send(ack(msg.seq))
-    # ⑥ finally：取消 checker；断开日志写在 await 之前
+            await ws.send(heartbeat_ack(msg.seq))
+        elif msg.type == "business":
+            await ws.send(business_ack(msg.seq))
+    # ⑤ finally：取消 checker；断开日志写在 await 之前
 ```
 
 四个必须守住的设计点：
 
 1. **策略是 per-connection 的**：每个 ECU 一条独立 `LinkStatusMachine` + 独立 `InboundSilenceMonitor`。
-2. **锚点 = 发完 `register_ack` 的时刻**，不是 TCP accept，避免"连上但首拍未到"就被记静默。
-3. **注册前有独立超时** `REGISTER_TIMEOUT`（如 10s），到点未注册即关连接。
-4. **`config.py` 只留传输/循环常量**（HOST/PORT/URI/CHECK_INTERVAL），判定策略一律走 `policy`。
+2. **锚点 = 连接建立并取到策略的时刻**，不是 TCP accept 之前，避免"连上但首拍未到"就被记静默。
+3. **没有注册阶段**，因此也没有 `REGISTER_TIMEOUT`；标识不合法时直接关闭连接。
+4. **`config.py` 只留传输/循环常量**（HOST/PORT/URI/CONNECT_URI/CHECK_INTERVAL），判定策略一律走 `policy`。
 
 ---
 
@@ -238,20 +228,20 @@ def resolve_policy(device_id: str) -> DevicePolicy | None:
 |---|---|
 | 连接管理 | 用连接池，别每次新建连接 |
 | 阻塞调用 | 服务端 `await asyncio.to_thread(resolve_policy, device_id)`，避免卡住 Sanic 事件循环 |
-| 未知 / 禁用 | 返回 `None`，调用方回 `register_nack` |
-| 脏数据 | `DevicePolicy.__post_init__` 会抛 `ValueError`，在 resolve 层捕获并映射为 `bad_request` |
+| 未知 / 禁用 | 返回 `None`，调用方关闭连接并记日志 |
+| 脏数据 | `DevicePolicy.__post_init__` 会抛 `ValueError`，在 resolve 层捕获，记日志并关闭连接 |
 | 缓存（可选） | 按 `device_id` 加短 TTL 缓存，管理端改策略时失效；本阶段不需要 |
 
 调用点：
-- **服务端**：注册拿到 `device_id` 后 `resolve_policy` → 成功则下发 `register_ack`。
-- **客户端**：不查库，用 `register_ack` 的字段重建 `DevicePolicy`。
+- **服务端**：连接建立时从查询参数取 `device_id`，`resolve_policy` 取到策略才开始判活；取不到直接关闭。
+- **客户端**：不查库，参数由设备侧配置提供；后期可由设备管理服务下发。
 
-本阶段等价物：`policy = DEFAULT_POLICY`（即 resolve 永远返回默认策略）。
+本阶段等价物：`resolve_policy` 恒返回 `DEFAULT_POLICY`（见 `ws_server.py`）。
 
 ---
 
 ## 8. 本阶段范围
 
 - **做**：周期性心跳 + 三态判定，参数由注入的 `DevicePolicy` 提供。
-- **不做**：数据库读写、握手报文的真实收发实现、协商/版本号、按类型二级策略表、per-device 抖动参数。
+- **不做**：数据库读写、注册报文的收发（注册走设备管理服务的 HTTP 接口）、协商/版本号、按类型二级策略表、per-device 抖动参数。
 - 后续接入 DB 时，实现第 7 节的 `resolve_policy()` 即可，心跳模块不改。

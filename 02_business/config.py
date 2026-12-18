@@ -17,6 +17,11 @@ PORT = 8888
 # ②的服务端是 Sanic，WebSocket 挂在 /ws 路由上（dummy_ws_server 不校验路径，同样能用）
 URI = f"ws://{HOST}:{PORT}/ws"
 
+# 连接时带上设备标识，服务端据此取这台设备的判定参数。
+# URI 只用于日志展示，因此日志里看到的仍是 /ws，不带查询串。
+DEVICE_ID = "demo-device"
+CONNECT_URI = f"{URI}?device_id={DEVICE_ID}"
+
 # ── 本地检查节奏 ───────────────────────────────────────────────
 # 发送协程按它决定"多久看一次要不要补心跳"，
 # 检查协程按它决定"多久扫一次过期报文"。
@@ -24,5 +29,5 @@ URI = f"ws://{HOST}:{PORT}/ws"
 CHECK_INTERVAL = 1
 
 # ── 业务节奏（不是设备策略，不进 policy）───────────────────────
-# 模拟设备约每 5 秒上报一条 telemetry
+# 模拟设备约每 5 秒上报一条 business
 BUSINESS_INTERVAL = 5

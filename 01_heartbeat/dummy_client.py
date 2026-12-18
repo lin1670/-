@@ -21,7 +21,7 @@ import json
 
 from websockets.asyncio.client import connect
 
-from config import URI
+from config import CONNECT_URI, URI
 from device_policy import DEFAULT_POLICY
 
 # 静默时长要跨过服务端判离线的时间点（约 92 秒），取 100 秒留余量
@@ -35,7 +35,7 @@ def heartbeat(seq):
 async def main():
     beat = DEFAULT_POLICY.heartbeat_interval_seconds
 
-    async with connect(URI, ping_interval=None, proxy=None) as ws:
+    async with connect(CONNECT_URI, ping_interval=None, proxy=None) as ws:
         print(f"[dummy_client] 已连接 {URI}")
 
         # 阶段 A：正常发 2 次 JSON 心跳

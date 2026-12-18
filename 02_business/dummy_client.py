@@ -3,7 +3,7 @@
 时间线（默认策略：30s 一拍 / 2s 回执窗口 / 32s 首窗）：
   1. 正常发 2 次 JSON 心跳
   2. 沉默 100 秒（保持连接）
-  3. 恢复阶段只发 3 条 telemetry、不发心跳
+  3. 恢复阶段只发 3 条 business、不发心跳
      → 证明业务报文同样能让服务端走完恢复链
 
 服务端预期（以最后一次正常心跳为起点）：
@@ -19,7 +19,7 @@ import time
 
 from websockets.asyncio.client import connect
 
-from config import URI
+from config import CONNECT_URI, URI
 from device_policy import DEFAULT_POLICY
 
 SILENCE_SECONDS = 100
@@ -29,16 +29,16 @@ def heartbeat(seq):
     return json.dumps({"type": "heartbeat", "seq": seq, "ts": time.time()})
 
 
-def telemetry(seq, data):
+def business(seq, data):
     return json.dumps(
-        {"type": "telemetry", "seq": seq, "ts": time.time(), "data": data}
+        {"type": "business", "seq": seq, "ts": time.time(), "data": data}
     )
 
 
 async def main():
     beat = DEFAULT_POLICY.heartbeat_interval_seconds
 
-    async with connect(URI, ping_interval=None, proxy=None) as ws:
+    async with connect(CONNECT_URI, ping_interval=None, proxy=None) as ws:
         print(f"[dummy_client] 已连接 {URI}")
 
         # 阶段 A：正常发 2 次 JSON 心跳
@@ -58,7 +58,7 @@ async def main():
         for i in range(DEFAULT_POLICY.acks_to_online):
             seq = 100 + i
             data = {"temp": 36.5, "speed": 0}
-            await ws.send(telemetry(seq, data))
+            await ws.send(business(seq, data))
             print(f"[dummy_client] 恢复发送业务 seq={seq}（不发心跳）")
 
             if i < DEFAULT_POLICY.acks_to_online - 1:

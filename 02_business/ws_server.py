@@ -2,8 +2,8 @@
 
 报文分发：
   heartbeat → heartbeat_ack
-  telemetry → telemetry_ack（业务回执，业务流量参与双向保活）
-  非法 JSON / 未知类型只记日志，不崩溃
+  business  → business_ack（业务回执，业务流量参与双向保活）
+  非法 JSON / 未知类型只记日志，不回复
 
 三态判定（阈值全部来自注入的 DevicePolicy）：
   - 收到任何入站消息 → mark_seen() 重置静默窗口；同时 record_ack()
@@ -13,11 +13,11 @@
   - 再次收到入站消息 → ack 链推进（离线→不稳定，连续 acks_to_online 次→在线）
 
 ②相对①的唯一差别：
-  ①的服务端只认心跳；②的入站可能是 heartbeat / telemetry / 未知类型 / 非法 JSON，
+  ①的服务端只认心跳；②的入站可能是 heartbeat / business / 未知类型 / 非法 JSON，
   它们都证明连接还活着，因此 mark_seen() / record_ack() 放在 JSON 解析之前。
 
-本阶段仍不做注册握手：策略用 DEFAULT_POLICY 模拟"已取到"。
-真实接入时把 `policy = DEFAULT_POLICY` 换成 `resolve_policy(device_id)` 即可。
+本期不做注册：设备标识随连接地址传入，resolve_policy(device_id) 统一返回默认策略，
+期末换成按 device_id 查设备档案即可。
 
 关键坑（与①相同）：
   1. app.config.WEBSOCKET_PING_INTERVAL = None  ← 关底层自动 ping
@@ -41,6 +41,11 @@ app = Sanic("heartbeat_business_server")
 app.config.WEBSOCKET_PING_INTERVAL = None
 
 
+def resolve_policy(device_id):
+    """本期统一返回默认策略；期末按 device_id 查设备档案。"""
+    return DEFAULT_POLICY
+
+
 async def check_client_silence(monitor):
     """后台检查协程：每秒让 InboundSilenceMonitor 检查静默时长。"""
     while True:
@@ -54,8 +59,8 @@ async def handler(request, ws):
     peer = request.ip
     print(f"[sanic] 客户端已连接：{peer}")
 
-    # 假设已取到该设备的策略；真实接入时换成 policy = resolve_policy(device_id)
-    policy = DEFAULT_POLICY
+    # 设备标识随连接地址传入；本期所有设备共用默认策略
+    policy = resolve_policy(request.args.get("device_id"))
 
     # 每个连接一套独立的判定对象
     status = LinkStatusMachine(f"客户端{peer}", policy)
@@ -87,15 +92,17 @@ async def handler(request, ws):
                     json.dumps({"type": "heartbeat_ack", "ack_seq": msg.get("seq")})
                 )
 
-            elif msg_type == "telemetry":
+            elif msg_type == "business":
                 # 业务数据同样回执：客户端靠它确认业务报文被处理
                 print(f"[sanic] 收到业务数据 seq={msg.get('seq')} "
                       f"data={msg.get('data')}")
                 await ws.send(
-                    json.dumps({"type": "telemetry_ack", "ack_seq": msg.get("seq")})
+                    json.dumps({"type": "business_ack", "ack_seq": msg.get("seq")})
                 )
 
             else:
+                # 未知类型只记日志、不回执：没被处理就不该确认，
+                # 发送方会因为等不到回执记一次超时，这是预期的。
                 print(f"[sanic] 收到未知类型：{msg_type}")
 
     except (ConnectionClosed, WebsocketClosed):

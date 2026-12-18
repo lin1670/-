@@ -1,9 +1,9 @@
 """客户端：asyncio 五协程版 + 三态判定（业务为主、心跳兜底）。
 
 五个协程各管一件事，名字直接说明"什么时候做什么"：
-    send_heartbeat_if_idle       ：出站空闲满 30 秒才补一拍心跳
-    send_periodic_business       ：周期业务，约每 5 秒一条 telemetry
-    send_burst_business          ：非周期业务，随机 2~8 秒一条 telemetry
+    send_heartbeat               ：出站空闲满 30 秒才补一拍心跳
+    send_periodic_business       ：周期业务，约每 5 秒一条 business
+    send_burst_business          ：非周期业务，随机 2~120 秒一条 business
     check_message_timeouts       ：扫出等回执超时的报文，逐条记 miss
     receive_acks                 ：收回执，推进 ack 链并销账
 
@@ -33,7 +33,7 @@ import time
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from config import BUSINESS_INTERVAL, CHECK_INTERVAL, URI
+from config import BUSINESS_INTERVAL, CHECK_INTERVAL, CONNECT_URI, URI
 from device_policy import DEFAULT_POLICY
 from link_status import LinkStatusMachine, AwaitingAck
 
@@ -62,9 +62,9 @@ class OutboundClock:
         return time.monotonic() - self._last_outbound
 
 
-def _build_telemetry(seq, data):
+def _build_business(seq, data):
     return json.dumps(
-        {"type": "telemetry", "seq": seq, "ts": time.time(), "data": data}
+        {"type": "business", "seq": seq, "ts": time.time(), "data": data}
     )
 
 
@@ -78,7 +78,7 @@ async def _send_business(
     seq = next(seq_counter)
 
     try:
-        await ws.send(_build_telemetry(seq, data))
+        await ws.send(_build_business(seq, data))
     except ConnectionClosed:
         print("[async] 连接已断开，停止发送业务数据")
         return False
@@ -127,7 +127,7 @@ async def send_heartbeat(
 async def send_periodic_business(
     ws, seq_counter, out_clock, awaiting_ack
 ):
-    """协程二：周期业务，约每 BUSINESS_INTERVAL 上报一条 telemetry。"""
+    """协程二：周期业务，约每 BUSINESS_INTERVAL 上报一条 business。"""
     while True:
         await asyncio.sleep(BUSINESS_INTERVAL)
 
@@ -143,7 +143,7 @@ async def send_periodic_business(
 async def send_burst_business(
     ws, seq_counter, out_clock, awaiting_ack
 ):
-    """协程三：非周期业务，随机间隔上报 telemetry（模拟告警、状态突变等）。"""
+    """协程三：非周期业务，随机间隔上报 business（模拟告警、状态突变等）。"""
     while True:
         await asyncio.sleep(
             random.uniform(BURST_MIN_INTERVAL, BURST_MAX_INTERVAL)
@@ -182,7 +182,7 @@ async def receive_acks(ws, awaiting_ack, status):
 
         msg_type = msg.get("type")
 
-        if msg_type not in ("heartbeat_ack", "telemetry_ack"):
+        if msg_type not in ("heartbeat_ack", "business_ack"):
             print(f"[async] 收到未知类型：{msg_type}")
             continue
 
@@ -217,7 +217,7 @@ async def main():
           f"突发 {BURST_MIN_INTERVAL}~{BURST_MAX_INTERVAL}s；"
           f"出站空闲满 {policy.heartbeat_interval_seconds}s 才补心跳")
 
-    async with connect(URI, ping_interval=None, proxy=None) as ws:
+    async with connect(CONNECT_URI, ping_interval=None, proxy=None) as ws:
         print(f"[async] 已连接 {URI}")
 
         tasks = [

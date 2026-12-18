@@ -26,7 +26,7 @@ import time
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from config import CHECK_INTERVAL, URI
+from config import CHECK_INTERVAL, CONNECT_URI, URI
 from device_policy import DEFAULT_POLICY
 from link_status import LinkStatusMachine, AwaitingAck
 
@@ -131,14 +131,14 @@ async def receive_acks(ws, awaiting_ack, status):
 
 
 async def main():
-    # 假设已取到策略；真实接入换成 resolve_policy(device_id)
+    # 本阶段两端都用默认参数；后期改由注册结果下发
     policy = DEFAULT_POLICY
 
     status = LinkStatusMachine("服务端", policy)
     awaiting_ack = AwaitingAck(policy)
     out_clock = OutboundClock()
 
-    async with connect(URI, ping_interval=None, proxy=None) as ws:
+    async with connect(CONNECT_URI, ping_interval=None, proxy=None) as ws:
         print(f"[async] 已连接 {URI}")
         print(f"[async] 策略 device_id={policy.device_id} "
               f"heartbeat={policy.heartbeat_interval_seconds}s "

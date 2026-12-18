@@ -7,13 +7,13 @@
 
 - ✅ `01_heartbeat/`：Sanic 服务端（路由 `/ws`）+ 在线/不稳定/离线三态 + 设备策略注入（`device_policy.py` + `link_status.py`）；客户端含 sleep / timer / async 三版，三组场景验证通过。
 - ✅ `02_business/`：在 `01` 的基础上叠加业务报文；业务报文同样进入三态判定，业务流量抑制心跳，四组场景验证通过（正常 / 哑巴服务端 / dummy_client / flaky）。
-- ✅ 设计文档：`DESIGN_device_policy.md`（设备策略、握手报文、表结构、`resolve_policy` 要点）。
+- ✅ 设计文档：`DESIGN_device_policy.md`（设备策略、设备标识、表结构、`resolve_policy` 要点）。
 - ⬜ 后续可选：北向 HTTP API（Sanic 同进程挂 HTTP 路由）→ MySQL 持久化（落地 `resolve_policy`）→ Docker 部署，见第 7 节。
 
 ## 1. 项目定位
 
 - **教学项目**：从最简单版本逐步演进，注释写清楚明白，不追求高性能、不引入高级技术栈。
-- 本 demo 的教学任务核心是手搓 WebSocket 长连接心跳保活机制。
+- 本 demo 的一个教学任务核心是手搓 WebSocket 长连接心跳保活机制。
 - 完整项目蓝图（无要求，但可扩展）：
   - 服务端北向暴露 HTTP RESTful API 给设备管理员
   - 服务端南向通过 WebSocket 长连接接入设备（本 demo）
@@ -33,7 +33,9 @@
 
 两份的客户端结构一致，`02` 只比 `01` 多两个业务发送协程（周期业务、突发业务），便于对照阅读。
 
-设备策略 / 握手报文 / 表结构 / `resolve_policy` 的设计见根目录 `DESIGN_device_policy.md`。
+连接地址形如 `ws://host:8888/ws?device_id=ecu-brake-001`：设备标识随查询参数传入，服务端据此取策略；链路上没有注册报文，注册与分组走设备管理服务的 HTTP 接口。
+
+设备策略 / 设备标识 / 表结构 / `resolve_policy` 的设计见根目录 `DESIGN_device_policy.md`。
 
 关键事实：**sanic 是服务端框架，没有 WebSocket 客户端**，所以服务端与客户端是两套独立代码，互不依赖。
 
@@ -41,7 +43,7 @@
 
 1. **协议库**：`websockets 17.4`（已装入 `.venv`）。客户端连接参数 `ping_interval=None, proxy=None`；服务端 `serve(..., ping_interval=None)`。**关闭库自动 ping 是硬性要求**，否则库会在后台替双方保活，自建的超时判定被掩盖。
 2. **三态判定**：`LinkStatusMachine` 在线 / 不稳定 / 离线，**不能跳步**。1 次 miss→不稳定；连续 `misses_to_offline` 次 miss→离线；1 次 ack→不稳定；连续 `acks_to_online` 次 ack→在线。miss/ack 各有一条连续计数，反向事件清零。不稳定/离线**只改状态和打印**，不改变发送行为。
-3. **设备策略注入**：判定参数全部来自注入的 `DevicePolicy`（`device_policy.py`）：`heartbeat_interval_seconds` / `ack_timeout_seconds` / `misses_to_offline` / `acks_to_online`，默认 30s / 2s / 3 / 3；校验 `0 < ack_timeout < heartbeat_interval`（上一拍必须能在下一拍之前出结论）。`config.py` 只留传输/循环常量。接库时把 `DEFAULT_POLICY` 换成 `resolve_policy(device_id)`。
+3. **设备策略注入**：判定参数全部来自注入的 `DevicePolicy`（`device_policy.py`）：`heartbeat_interval_seconds` / `ack_timeout_seconds` / `misses_to_offline` / `acks_to_online`，默认 30s / 2s / 3 / 3；校验 `0 < ack_timeout < heartbeat_interval`（上一拍必须能在下一拍之前出结论）。`config.py` 只留传输/循环常量。服务端连接时用 `resolve_policy(device_id)` 取策略，本期恒返回 `DEFAULT_POLICY`；接库时只改这个函数的内部实现，判定代码不动。
 4. **客户端三条职责**：`send_heartbeat` 空闲满一个心跳周期才补一拍（连接后立即发首拍）；`check_message_timeouts` 每 1 秒扫表，**每条**过期报文记 1 次 miss；`receive_acks` 任何合法回执都记 ack，能对上 seq 才销账（迟到/重复回执也算 ack）。**没有节流、没有欠账队列**。
 5. **业务进账本并抑制心跳**（`02`）：业务发送成功即 `OutboundClock.mark()` + `AwaitingAck.mark_sent(seq)`，两个业务协程共用一个发送出口 `_send_business()`。业务周期（5s）与心跳周期（30s）**各自独立**，不规定"心跳必须比业务快"；业务停止后出站空闲满 30 秒，心跳自动补位，因此"没有业务数据"时链路照样有保活流量。
 6. **服务端入站静默首窗**：`InboundSilenceMonitor` 的首窗 = `heartbeat + ack` = 32 秒，覆盖"一个心跳周期 + 一次回执在途"，正常心跳卡在周期边界也不会被误判；此后每 30 秒补记 1 次超时，默认 32/62/92 秒走完 在线→不稳定→离线。
@@ -51,7 +53,7 @@
 10. **Sanic 服务端**：`sanic 25.12.1`（已装入 `.venv`）。路由写成 `@app.websocket("/ws")`，处理函数 `(request, ws)`；用 `while True: await ws.recv()` 替代 `async for`，断开时捕获 `ConnectionClosed | WebsocketClosed`；`app.config.WEBSOCKET_PING_INTERVAL = None` 关闭底层 20 秒自动 ping；`app.run(single_process=True, access_log=False, motd=False)`。客户端不受影响。
 11. **Sanic 断开日志顺序**：客户端正常发 close 帧时，Sanic 会**取消处理协程**（`recv()` 抛 `asyncio.CancelledError`），此时 `finally` 里的 `await` 会立刻再抛一次取消异常。因此**断开日志必须写在 `finally` 的 `await` 之前**，否则"客户端中止了但服务端毫无提示"。强杀（RST）走 `ConnectionClosed`，日志正常；沉默不断连走 checker 的 32 秒首窗判定，互不影响。
 12. **测试方法**：杀进程只能测"连接断开"，测不出"空闲超时"；验服务端超时必须用 `dummy_client.py` 这种沉默但不断连的桩。
-13. **双向保活**：判定只看入站消息，所以"业务为主、心跳兜底"下，业务报文也必须回执（`telemetry_ack`）。否则抑制心跳期间本端收不到任何入站消息，会误判对端离线。
+13. **双向保活**：判定只看入站消息，所以"业务为主、心跳兜底"下，业务报文也必须回执（`business_ack`）。否则抑制心跳期间本端收不到任何入站消息，会误判对端离线。
 
 ## 4. 运行方式（在项目根目录执行，用路径区分产出）
 
@@ -93,20 +95,20 @@
 
 ## 6. 02_business 完成情况（三态 + 业务抑制心跳）
 
-1. **服务端**：`01` 的 Sanic 三态接入 + 业务报文分发；每连接一个 `LinkStatusMachine` + `InboundSilenceMonitor` + `check_client_silence` 任务。**入站即确认**：先 `monitor.mark_seen()` + `status.record_ack()`（放在 JSON 解析之前），heartbeat / telemetry / 未知类型 / 非法 JSON 都能推进恢复链。
+1. **服务端**：`01` 的 Sanic 三态接入 + 业务报文分发；每连接一个 `LinkStatusMachine` + `InboundSilenceMonitor` + `check_client_silence` 任务。**入站即确认**：先 `monitor.mark_seen()` + `status.record_ack()`（放在 JSON 解析之前），heartbeat / business / 未知类型 / 非法 JSON 都能推进恢复链。
 2. **客户端五协程**：`send_heartbeat` / `send_periodic_business` / `send_burst_business` / `check_message_timeouts` / `receive_acks`。
 3. **业务抑制心跳**：唯一业务出口 `_send_business()`，发送成功即 `OutboundClock.mark()` + `AwaitingAck.mark_sent(seq)`。周期业务 5 秒、突发 2~8 秒，出站几乎不空闲，心跳自然被抑制；业务一停，空闲满 30 秒心跳自动补位。
-4. **业务进账本**：`heartbeat_ack` / `telemetry_ack` 都按 `ack_seq` 销账；业务报文超时同样记 1 次 miss，所以"业务照发但不回包"也能判死。
+4. **业务进账本**：`heartbeat_ack` / `business_ack` 都按 `ack_seq` 销账；业务报文超时同样记 1 次 miss，所以"业务照发但不回包"也能判死。
 5. **`config.py`**：只留 `HOST/PORT/URI/CHECK_INTERVAL` + `BUSINESS_INTERVAL=5`，不出现"心跳必须比业务快"之类的约束。
-6. **测试桩**：`dummy_client` 静默 100s 后用 **3 条 telemetry** 恢复（不发心跳，证明业务报文参与判定）；`dummy_ws_server` 只收不回；`flaky_ws_server` 心跳/业务都回对应 ACK，正常 3 条 ↔ 沉默 100s。
+6. **测试桩**：`dummy_client` 静默 100s 后用 **3 条 business** 恢复（不发心跳，证明业务报文参与判定）；`dummy_ws_server` 只收不回；`flaky_ws_server` 心跳/业务都回对应 ACK，正常 3 条 ↔ 沉默 100s。
 7. **实测**：
    - 正常链路：22 秒内只发 1 拍心跳，其余全是业务回执，持续 `在线`；
    - 哑巴服务端：连续 3 条报文没回执，约 7 秒走完 `在线→不稳定→离线`；
-   - `dummy_client`：服务端 在线→不稳定→离线→不稳定→在线，恢复阶段只靠 telemetry；
+   - `dummy_client`：服务端 在线→不稳定→离线→不稳定→在线，恢复阶段只靠 business；
    - `flaky_ws_server`：客户端反复走 在线→不稳定→离线→不稳定→在线；
    - 强杀客户端：服务端立即打印断开与最终状态。
 
-## 7. 更后面的可扩展路线
+## 7. 更后面的扩展路线
 
 - 两份留底（`01` / `02`）已完成，均为三态 + 策略注入；`01` 只跑心跳，`02` 叠加业务报文并用业务流量抑制心跳。
 - 后续可叠加：北向 HTTP RESTful API（Sanic 同进程挂 HTTP 路由）→ MySQL 持久化（落地 `resolve_policy`）→ Dockerfile 云端部署。
